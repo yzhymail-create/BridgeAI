@@ -209,7 +209,7 @@ def test_send_once():
             "context_token": "ctx777", "text": "你好",
         }, ensure_ascii=False), encoding="utf-8")
         (Path(tmp) / "outbox" / "777.txt").write_text("你好，我是 Muse。", encoding="utf-8")
-        b.set_status(777, "pending-send")
+        b.set_status(777, "received")
 
         # 无 ret 但 HTTP 成功：顺序调两次，只发一次，记 sent
         calls = []
@@ -233,7 +233,7 @@ def test_send_once():
         assert status["777"]["status"] == "sent", "无 ret 但 HTTP 成功应记 sent"
 
         # 并发调两次（模拟 worker 与主聊天同时发），也只发一次
-        b.set_status(777, "pending-send")
+        b.set_status(777, "received")
         slow_calls = []
 
         def slow_sender(to_user_id, context_token, text):
@@ -271,7 +271,7 @@ def test_send_once():
 
         Bridge.send_message = lambda self, to, ctx, text: fail_sender(to, ctx, text)
         try:
-            b.set_status(777, "pending-send")
+            b.set_status(777, "received")
             assert b.cmd_send_once(args) == 1, "发送失败应返回 1"
         finally:
             Bridge.send_message = real_send
@@ -699,6 +699,102 @@ def test_burst_merge_support():
             raise AssertionError("非法状态应被拒绝")
 
 
+def test_unreplied_listing():
+    """⑫ 未回复清单：sent/merged 不列，其余列出；年龄过滤与 ack 透出。"""
+    from datetime import datetime, timezone
+    with tempfile.TemporaryDirectory() as tmp:
+        b = _make_bridge(tmp)
+        old_iso = datetime.fromtimestamp(
+            time.time() - 7200, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_iso = datetime.fromtimestamp(
+            time.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cases = ((201, "received", old_iso), (202, "pending-send", old_iso),
+                 (203, "executing", old_iso), (204, "sent", old_iso),
+                 (205, "merged", old_iso), (206, "received", now_iso))
+        for mid, state, received in cases:
+            (Path(tmp) / "inbox" / f"{mid}.json").write_text(json.dumps({
+                "message_id": mid, "from_user_id": "owner123",
+                "context_token": f"ctx{mid}", "create_time_ms": mid,
+                "type": "text", "text": f"消息{mid}",
+                "received_at": received,
+            }, ensure_ascii=False), encoding="utf-8")
+            b.set_status(mid, state)
+        # 给 202 补一个 ack 记录，验证 ack_at 透出
+        status_path = Path(tmp) / "state" / "status.json"
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+        status["202"]["notes"] = {"ack": old_iso}
+        status_path.write_text(json.dumps(status, ensure_ascii=False),
+                               encoding="utf-8")
+        all_unreplied = b.list_unreplied()
+        assert [u["message_id"] for u in all_unreplied] == \
+            ["201", "202", "203", "206"], all_unreplied
+        assert all_unreplied[1]["ack_at"] == old_iso
+        assert all_unreplied[0]["ack_at"] is None
+        assert all_unreplied[0]["age_secs"] >= 7000
+        assert all_unreplied[0]["text_preview"] == "消息201"
+        old_only = b.list_unreplied(older_than_secs=3600)
+        assert [u["message_id"] for u in old_only] == ["201", "202", "203"], \
+            old_only
+
+
+def test_pending_send_guard():
+    """⑬ pending-send 防原样重发：结果不明+未改写拒发；改写后放行；
+    407（肯定没发出去）可原样重试；非字符串 text 不崩；无时区时间按 UTC。"""
+    import os
+    with tempfile.TemporaryDirectory() as tmp:
+        b = _make_bridge(tmp)
+        (Path(tmp) / "inbox" / "301.json").write_text(json.dumps({
+            "message_id": 301, "from_user_id": "owner123",
+            "context_token": "ctx301", "create_time_ms": 1,
+            "type": "text", "text": "原消息",
+        }, ensure_ascii=False), encoding="utf-8")
+        outbox = Path(tmp) / "outbox" / "301.txt"
+        outbox.write_text("原回复", encoding="utf-8")
+        past = time.time() - 100
+        os.utime(outbox, (past, past))
+        args = argparse.Namespace(message_id="301")
+        calls = []
+        real_send = Bridge.send_message
+        Bridge.send_message = lambda self, to, ctx, text: (
+            calls.append(text), (True, True, ""))[1]
+        try:
+            # 结果不明（无标记按不明）+ outbox 未改写 → 拒发
+            b.set_status(301, "pending-send", note="网络错误：Remote end closed")
+            try:
+                b.cmd_send_once(args)
+            except BridgeError:
+                pass
+            else:
+                raise AssertionError("结果不明且未改写应拒发")
+            assert not calls, "拒发时不应真发"
+            # 改写 outbox（mtime 更新）→ 放行
+            outbox.write_text("补回：之前没回上，现在补上", encoding="utf-8")
+            future = time.time() + 100
+            os.utime(outbox, (future, future))
+            assert b.cmd_send_once(args) == 0
+            assert calls == ["补回：之前没回上，现在补上"]
+            # 407 失败（send_ambiguous=False）→ 原样重试放行
+            b.set_status(301, "pending-send", note="407 Proxy Authentication Required",
+                         extra={"send_ambiguous": False})
+            os.utime(outbox, (past, past))
+            assert b.cmd_send_once(args) == 0
+            assert len(calls) == 2
+        finally:
+            Bridge.send_message = real_send
+        # 非字符串 text 不崩
+        (Path(tmp) / "inbox" / "302.json").write_text(json.dumps({
+            "message_id": 302, "from_user_id": "owner123",
+            "context_token": "ctx302", "create_time_ms": 2,
+            "type": "text", "text": 12345,
+        }, ensure_ascii=False), encoding="utf-8")
+        b.set_status(302, "received")
+        items = {u["message_id"]: u for u in b.list_unreplied()}
+        assert items["302"]["text_preview"] == ""
+        # 无时区时间按 UTC 解析
+        assert bridge._iso_to_epoch("2026-11-29T10:00:00") == \
+            bridge._iso_to_epoch("2026-11-29T10:00:00Z")
+
+
 TESTS = [
     ("① 二维码编解码往返与载荷判定", test_qr_roundtrip),
     ("② 消息过滤与非文字固定回复", test_filtering),
@@ -711,6 +807,8 @@ TESTS = [
     ("⑨ 正文守卫拒发空正文与 -- 开头", test_body_guard),
     ("⑩ 正在输入 payload/缓存/静默降级与挂接点", test_typing),
     ("⑪ 连发合并支撑 pending 与 merged 状态", test_burst_merge_support),
+    ("⑫ 未回复清单 unreplied 与年龄过滤", test_unreplied_listing),
+    ("⑬ pending-send 防原样重发与异常形态", test_pending_send_guard),
 ]
 
 

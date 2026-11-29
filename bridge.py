@@ -14,8 +14,10 @@ https://github.com/tencent/openclaw-weixin/blob/HEAD/docs/protocol_zh_CN.md
 - bot_token、qrcode 值、二维码载荷原文只存 state/session.json 与
   state/login_session.json（0600），绝不写进日志、聊天输出或其他文件；
 - 所有日志输出前一律过 redact() 脱敏；
-- login 只在用户说“手机在手边，马上扫”之后由主聊天触发；
-  二维码过期不自动重生成，不自动循环登录流程。
+- login 触发方式（2026-11-29 用户改定）：会话满 3 天由看门狗叫醒 agent
+  自动发起预防性续登录（新二维码发到微信让用户扫，见需求说明 §十八）；
+  会话已过期时在主聊天发码。仍不自动循环登录：每轮最多发码 3 次，
+  扫不上就停下等下一轮叫醒（6 小时后）或用户开口。
 
 子命令：login / wait-login / serve / send / send-once / note / send-media /
 status / pending / mark。图片与文件的编解码、上传下载在 media.py。
@@ -158,6 +160,23 @@ class _RedactingFormatter(logging.Formatter):
 def _now_iso():
     """当前 UTC 时间，ISO 格式（带 Z 后缀）。"""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso_to_epoch(text):
+    """ISO 时间字符串（带 Z）转 epoch 秒；解析不了返回 None。
+
+    无时区后缀的字符串按 UTC 解释（与 _now_iso 同口径），
+    避免被系统本地时区带偏。
+    """
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def _load_json(path):
@@ -561,14 +580,17 @@ class Bridge:
         finally:
             fp.close()
 
-    def set_status(self, message_id, state, note=""):
-        """推进一条消息的状态，并同步 inbox 文件里的状态字段。"""
+    def set_status(self, message_id, state, note="", extra=None):
+        """推进一条消息的状态，并同步 inbox 文件里的状态字段。
+
+        extra: 可选 dict，合并进状态条目（如 send_ambiguous 标记）。
+        """
         if state not in STATUSES:
             raise ValueError(f"非法状态 {state}，只允许：{'/'.join(STATUSES)}")
         with self._status_lock():
-            self._set_status_locked(message_id, state, note)
+            self._set_status_locked(message_id, state, note, extra)
 
-    def _set_status_locked(self, message_id, state, note=""):
+    def _set_status_locked(self, message_id, state, note="", extra=None):
         """set_status 的实际写操作（调用方须已持有状态锁）。"""
         data = self._load_status()
         entry = data.get(str(message_id), {})
@@ -576,6 +598,8 @@ class Bridge:
         entry["updated_at"] = _now_iso()
         if note:
             entry["note"] = note
+        if extra:
+            entry.update(extra)
         data[str(message_id)] = entry
         _atomic_write_json(self.state_dir / "status.json", data)
         inbox_file = self.inbox_dir / f"{message_id}.json"
@@ -613,6 +637,52 @@ class Bridge:
             })
         pending.sort(key=lambda p: (p["create_time_ms"] or 0, str(p["message_id"])))
         return pending
+
+    def list_unreplied(self, older_than_secs=0):
+        """列出收到了但还没回复的消息（2026-11-29 用户定：收到必记录、
+        回复必标记、没回复的故障后要补回）。
+
+        已回复的终态是 sent / merged；其余（received / executing /
+        pending-send）都算未回复。每项含 message_id、status、received_at
+        （inbox 收到时间）、updated_at（最后状态变更）、ack_at（收到确认
+        时间，没有为 None）、age_secs（距收到多久，解析不了为 None）、
+        text_preview（正文前 60 字）。older_than_secs > 0 时只列年龄
+        超过该秒数的（年龄未知的不列，宁缺勿滥）。按收到时间升序。
+        """
+        data = self._load_status()
+        now = time.time()
+        unreplied = []
+        for mid, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            state = entry.get("status")
+            if state in ("sent", "merged"):
+                continue
+            record = _load_json(self.inbox_dir / f"{mid}.json") or {}
+            received_at = record.get("received_at") or ""
+            updated_at = entry.get("updated_at") or ""
+            base = _iso_to_epoch(received_at)
+            if base is None:
+                base = _iso_to_epoch(updated_at)
+            age = int(now - base) if base is not None else None
+            if older_than_secs > 0 and (age is None or age < older_than_secs):
+                continue
+            notes = entry.get("notes") or {}
+            text = record.get("text")
+            if not isinstance(text, str):
+                text = ""
+            unreplied.append({
+                "message_id": mid,
+                "status": state,
+                "received_at": received_at,
+                "updated_at": updated_at,
+                "ack_at": notes.get("ack"),
+                "age_secs": age,
+                "text_preview": text[:60],
+            })
+        unreplied.sort(key=lambda u: (u["received_at"] or "",
+                                      str(u["message_id"])))
+        return unreplied
 
     # -- 二维码 -------------------------------------------------------------
 
@@ -781,6 +851,9 @@ class Bridge:
                         "ilink_user_id": resp.get("ilink_user_id") or "",
                         "saved_at": _now_iso(),
                     })
+                    # 新会话重置收信游标：旧会话的游标会让新会话拉不到
+                    # 消息（2026-11-29 实测：重登后消息不进来，重置才通）。
+                    self._save_cursor("")
                     # 登录成功，清理一次性文件
                     try:
                         self.login_session_path.unlink()
@@ -888,6 +961,7 @@ class Bridge:
         texts = []
         media_items = []  # (kind, item) 列表，kind 是 "image" 或 "file"
         unsupported_types = []
+        unsupported_items = []  # 未接入类型的原始 item，留着看结构（如转发文章卡片）
         for item in msg.get("item_list") or []:
             item_type = item.get("type")
             if item_type == media.ITEM_TYPE_TEXT:
@@ -900,6 +974,7 @@ class Bridge:
                 media_items.append(("file", item))
             else:
                 unsupported_types.append(item_type)
+                unsupported_items.append(item)
 
         record = {
             "message_id": mid,
@@ -961,6 +1036,7 @@ class Bridge:
             if unsupported_types:
                 # 同条消息里还混着语音/视频：记下来，worker 可决定是否提醒用户
                 record["unsupported_types"] = unsupported_types
+                record["raw_unsupported"] = unsupported_items
             self._write_inbox(record)
             self.set_status(mid, "received")
             detail = f"{len(record.get('text', ''))} 字" if texts else ""
@@ -972,6 +1048,7 @@ class Bridge:
         # 只有语音/视频等未接入类型：立即固定回复，不假装读过内容
         record["type"] = "non-text"
         record["item_types"] = [item.get("type") for item in msg.get("item_list") or []]
+        record["raw_unsupported"] = unsupported_items
         self._write_inbox(record)
         return self._reply_fixed(msg, mid, NON_TEXT_REPLY, sender, "non-text")
 
@@ -1039,9 +1116,15 @@ class Bridge:
                     poll_timeout = max(5, int(suggested) // 1000)
                 ret = resp.get("ret")
                 errcode = resp.get("errcode")
+                # 会话过期检查必须在 ret 检查之外：服务端过期时 ret 字段
+                # 缺失（None）、只给 errcode=-14，嵌在 ret 检查里永远触发不了
+                # （2026-11-29 事故：会话过期后 serve 静默空转数日不收消息）。
+                if ret == -14 or errcode == -14:
+                    # 先写 bridge.log 再抛：看门狗靠 grep 这行识别过期并叫醒
+                    # 通知扫码，只抛异常进 stderr 看门狗看不见（2026-11-29 审查）。
+                    self.log("error", "会话已过期（-14），serve 已停止；请重新登录")
+                    raise BridgeError("会话已过期（-14），serve 已停止；请重新登录")
                 if ret not in (None, 0):
-                    if ret == -14 or errcode == -14:
-                        raise BridgeError("会话已过期（-14），serve 已停止；请重新登录")
                     self.log("warning", f"getUpdates 返回 ret={ret}，5 秒后重试")
                     time.sleep(5)
                     continue
@@ -1107,6 +1190,14 @@ class Bridge:
             self.log("warning", f"sendMessage 失败：{exc}")
             return False, False, str(exc)
         if "ret" not in resp:
+            # 无 ret 时先查 errcode：会话过期等错误服务端可能只回 errcode
+            # 不回 ret（与 getUpdates 同形态），不查会把没发出的误记已发送
+            # （2026-11-29 审查）。正常响应无 errcode 或为 0，行为不变。
+            errcode = resp.get("errcode")
+            if errcode not in (None, 0):
+                errmsg = resp.get("errmsg") or f"errcode={errcode}"
+                self.log("warning", f"sendMessage 失败：{errmsg}")
+                return False, False, errmsg
             # 微信经常不回 ret，但消息实际能到（2026-11-22 实测）；只记日志
             self.log("info", f"sendMessage 已发出（无 ret，{log_label}）")
             return True, False, "响应没有 ret 字段"
@@ -1264,6 +1355,26 @@ class Bridge:
             label = f"文件 {path.name} {size} 字节"
         return self.send_message_item(to_user_id, context_token, item, label)
 
+    def latest_context_token(self, user_id):
+        """取该用户最近一条入站消息的 context_token（主动发送默认带上）。
+
+        2026-11-29 实测：不带 context_token 的主动发送服务端收了但
+        不送达（HTTP 成功、无 ret，看起来像发出去了）。主动发送
+        （send / send-media）没给令牌时用最近一条入站的兜底。
+        """
+        best = None
+        best_ts = -1
+        for path in self.inbox_dir.glob("*.json"):
+            record = _load_json(path) or {}
+            if record.get("from_user_id") != user_id:
+                continue
+            token = record.get("context_token") or ""
+            ts = record.get("create_time_ms") or 0
+            if token and ts >= best_ts:
+                best = token
+                best_ts = ts
+        return best or ""
+
     def cmd_send(self, args):
         """发文本给指定用户。文本从文件或 stdin 读，避免进 shell 历史。"""
         if args.text_file:
@@ -1276,7 +1387,8 @@ class Bridge:
             self.log("warning", f"正文守卫拒发：{guard_error}（send 命令，未发出）")
             raise BridgeError(guard_error)
         ok, confirmed, errmsg = self.send_message(
-            args.to, args.context_token or "", text
+            args.to, args.context_token or self.latest_context_token(args.to),
+            text
         )
         if ok and confirmed:
             print("服务端已接受（ret=0）。")
@@ -1302,7 +1414,8 @@ class Bridge:
             except media.MediaError as exc:
                 raise BridgeError(str(exc)) from exc
         ok, confirmed, errmsg = self.send_media(
-            args.to, args.context_token or "", path, kind,
+            args.to, args.context_token or self.latest_context_token(args.to),
+            path, kind,
             caption=args.caption or "")
         if ok and confirmed:
             print("服务端已接受（ret=0）。")
@@ -1334,6 +1447,24 @@ class Bridge:
             if entry.get("status") == "sent":
                 print(f"{message_id} 已发过，跳过。")
                 return 0
+            if entry.get("status") == "pending-send" and \
+                    entry.get("send_ambiguous", True):
+                # 防原样重发（2026-11-29 审查）：上次发送结果不明
+                # （连接中断类，可能已送达），outbox 自那时起没改写过
+                # 就拒绝再发原文；worker 改写成新补回（mtime 更新）后
+                # 自然放行。时间解析不了按拒绝处理（宁可不发）。
+                # 407 失败（send_ambiguous=False，肯定没发出去）不在此列，
+                # 原样重试安全。旧条目无此标记按不明处理（保守）。
+                manifest_probe = self.outbox_dir / f"{message_id}.media.json"
+                txt_probe = self.outbox_dir / f"{message_id}.txt"
+                target = manifest_probe if manifest_probe.exists() else txt_probe
+                updated_epoch = _iso_to_epoch(entry.get("updated_at") or "")
+                if target.exists() and (
+                        updated_epoch is None
+                        or target.stat().st_mtime <= updated_epoch):
+                    raise BridgeError(
+                        "pending-send 结果不明，outbox 未改写，拒绝原样重发；"
+                        "请改写为新补回，或 mark merged 加备注关闭")
             inbox_file = self.inbox_dir / f"{message_id}.json"
             if not inbox_file.exists():
                 raise BridgeError(f"inbox 里没有 {message_id}，无法发送")
@@ -1368,7 +1499,8 @@ class Bridge:
                                      record.get("context_token") or "", False)
                     print(f"{message_id} 已发出，记 sent。")
                     return 0
-                self.set_status(message_id, "pending-send", note=errmsg)
+                self.set_status(message_id, "pending-send", note=errmsg,
+                                extra={"send_ambiguous": "407" not in errmsg})
                 self.log("warning", f"{message_id} 媒体发送失败：{errmsg}")
                 print(f"发送失败：{errmsg}", file=sys.stderr)
                 return 1
@@ -1393,7 +1525,8 @@ class Bridge:
                                  record.get("context_token") or "", False)
                 print(f"{message_id} 已发出，记 sent。")
                 return 0
-            self.set_status(message_id, "pending-send", note=errmsg)
+            self.set_status(message_id, "pending-send", note=errmsg,
+                            extra={"send_ambiguous": "407" not in errmsg})
             self.log("warning", f"{message_id} 发送失败：{errmsg}")
             print(f"发送失败：{errmsg}", file=sys.stderr)
             return 1
@@ -1489,6 +1622,10 @@ class Bridge:
         inbox_files = list(self.inbox_dir.glob("*.json"))
         print(f"inbox 文件：{len(inbox_files)} 条")
         print("状态计数：" + "、".join(f"{s} {counts[s]}" for s in STATUSES))
+        stuck = self.list_unreplied(older_than_secs=3600)
+        if stuck:
+            print(f"未回复（超过 1 小时）：{len(stuck)} 条，"
+                  "跑 unreplied 看明细")
 
         # 最近活动时间（取 inbox 文件、游标、状态文件里最新的修改时间；
         # 不取日志文件，因为 status 命令本身就会碰日志文件）
@@ -1514,6 +1651,29 @@ class Bridge:
         """列出 received 状态的待处理消息（JSON 数组，供 worker 做连发合并判定）。"""
         print(json.dumps(self.list_pending(args.from_user_id or None),
                          ensure_ascii=False))
+        return 0
+
+    def cmd_unreplied(self, args):
+        """列出收到了但还没回复的消息（默认人读格式，--json 给机器读）。
+
+        --older-than 秒数：只列收到超过该时长的（故障后补回检查用 3600）。
+        """
+        items = self.list_unreplied(args.older_than or 0)
+        if args.json:
+            print(json.dumps(items, ensure_ascii=False))
+            return 0
+        if not items:
+            print("没有未回复的消息。")
+            return 0
+        print(f"未回复 {len(items)} 条：")
+        for it in items:
+            age = it["age_secs"]
+            age_text = (f"{age // 3600} 小时 {(age % 3600) // 60} 分"
+                        if age is not None else "未知")
+            ack_text = f"已确认 {it['ack_at']}" if it["ack_at"] else "未确认"
+            print(f"- {it['message_id']} [{it['status']}] 收到 "
+                  f"{it['received_at'] or '?'}（{age_text}前，{ack_text}）"
+                  f"：{it['text_preview']}")
         return 0
 
     # -- 命令：mark -----------------------------------------------------------
@@ -1584,6 +1744,14 @@ def build_parser():
     pending_parser.add_argument("--from", dest="from_user_id", default="",
                                 help="只列该发送人的（from_user_id）")
 
+    unreplied_parser = sub.add_parser(
+        "unreplied", help="列出收到了但还没回复的消息（故障后补回检查）")
+    unreplied_parser.add_argument("--json", action="store_true",
+                                  help="输出 JSON 数组（供看门狗/worker 读）")
+    unreplied_parser.add_argument("--older-than", dest="older_than",
+                                  type=int, default=0,
+                                  help="只列收到超过该秒数的（如 3600）")
+
     mark_parser = sub.add_parser("mark", help="推进一条消息的状态（供外部 worker 调用）")
     mark_parser.add_argument("message_id", help="消息 ID")
     mark_parser.add_argument("state", choices=list(STATUSES), help="新状态")
@@ -1615,6 +1783,8 @@ def main(argv=None):
             return bridge.cmd_status()
         if args.command == "pending":
             return bridge.cmd_pending(args)
+        if args.command == "unreplied":
+            return bridge.cmd_unreplied(args)
         if args.command == "mark":
             return bridge.cmd_mark(args)
     except BridgeError as exc:
