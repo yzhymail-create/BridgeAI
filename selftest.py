@@ -739,7 +739,9 @@ def test_unreplied_listing():
 
 def test_pending_send_guard():
     """⑬ pending-send 防原样重发：结果不明+未改写拒发；改写后放行；
-    407（肯定没发出去）可原样重试；非字符串 text 不崩；无时区时间按 UTC。"""
+    407（肯定没发出去）可原样重试；非字符串 text 不崩；无时区时间按 UTC。
+⑭ 407 自愈：文件密码已死时用本进程环境密码重写 proxy.env 再重试；
+   环境里没有代理变量、或环境密码与文件密码相同时不动文件；每进程最多 3 次。"""
     import os
     with tempfile.TemporaryDirectory() as tmp:
         b = _make_bridge(tmp)
@@ -795,6 +797,89 @@ def test_pending_send_guard():
             bridge._iso_to_epoch("2026-11-29T10:00:00Z")
 
 
+def test_proxy_407_reseed():
+    """⑭ 407 自愈：文件密码已死时用本进程环境密码重写 proxy.env 再重试；
+    环境里没有代理变量、或环境密码与文件密码相同时不动文件；每进程最多 3 次。"""
+    import os
+    import urllib.error
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"ret": 0}'
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _make_bridge(tmp)  # 配好日志，避免 reseed 的 warning 无处可写
+        proxy_file = Path(tmp) / "proxy.env"
+        real_proxy_file = bridge._PROXY_ENV_FILE
+        real_env_vars = dict(bridge._ENV_PROXY_VARS)
+        real_count = bridge._proxy_reseed_count
+        bridge._PROXY_ENV_FILE = proxy_file
+        try:
+            # 文件里是死密码，环境里是活密码：第一次 407 后重写，重试成功
+            proxy_file.write_text(
+                "https_proxy=http://dead:dead@proxy:3128\n", encoding="utf-8")
+            os.chmod(proxy_file, 0o600)
+            bridge._ENV_PROXY_VARS = {"https_proxy": "http://live:live@proxy:3128"}
+            bridge._proxy_reseed_count = 0
+            calls = {"n": 0}
+
+            def flaky_open(req, timeout):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 407, "Proxy Auth Required", {}, None)
+                return FakeResp()
+
+            real_open = bridge._open_url
+            real_sleep = bridge.time.sleep
+            bridge._open_url = flaky_open
+            bridge.time.sleep = lambda s: None
+            try:
+                out = bridge._http_json("GET", "https://example.invalid/x")
+            finally:
+                bridge._open_url = real_open
+                bridge.time.sleep = real_sleep
+            assert out == {"ret": 0}, "重写后重试应成功"
+            assert calls["n"] == 2, f"应调 2 次，实际 {calls['n']} 次"
+            assert "live" in proxy_file.read_text(encoding="utf-8"), "文件应被活密码重写"
+            assert bridge._proxy_reseed_count == 1, "应恰好重写 1 次"
+            mode = proxy_file.stat().st_mode & 0o777
+            assert mode == 0o600, f"重写后权限应为 0600，实际 {oct(mode)}"
+            # 环境密码与文件密码相同 → 不写
+            bridge._proxy_reseed_count = 0
+            assert bridge._reseed_proxy_env_from_os_environ() is False
+            assert bridge._proxy_reseed_count == 0
+            # 环境里没有代理变量 → 不动文件
+            bridge._ENV_PROXY_VARS = {}
+            proxy_file.write_text(
+                "https_proxy=http://dead:dead@proxy:3128\n", encoding="utf-8")
+            assert bridge._reseed_proxy_env_from_os_environ() is False
+            assert "dead" in proxy_file.read_text(encoding="utf-8"), "无环境变量时不应动文件"
+            # 每进程最多 3 次
+            bridge._ENV_PROXY_VARS = {"https_proxy": "http://live:live@proxy:3128"}
+            bridge._proxy_reseed_count = 0
+            for i in range(5):
+                proxy_file.write_text(
+                    f"https_proxy=http://dead{i}:dead@proxy:3128\n", encoding="utf-8")
+                bridge._reseed_proxy_env_from_os_environ()
+            assert bridge._proxy_reseed_count == 3, \
+                f"最多重写 3 次，实际 {bridge._proxy_reseed_count} 次"
+            # 文件不存在（请求没走文件代理）→ _http_json 不调 reseed：
+            # 直接验证 opener 为 None 时分支跳过
+            proxy_file.unlink()
+            assert bridge._proxy_opener_from_file() is None, "文件缺失时 opener 应为 None"
+        finally:
+            bridge._PROXY_ENV_FILE = real_proxy_file
+            bridge._ENV_PROXY_VARS = real_env_vars
+            bridge._proxy_reseed_count = real_count
+
+
 TESTS = [
     ("① 二维码编解码往返与载荷判定", test_qr_roundtrip),
     ("② 消息过滤与非文字固定回复", test_filtering),
@@ -809,6 +894,7 @@ TESTS = [
     ("⑪ 连发合并支撑 pending 与 merged 状态", test_burst_merge_support),
     ("⑫ 未回复清单 unreplied 与年龄过滤", test_unreplied_listing),
     ("⑬ pending-send 防原样重发与异常形态", test_pending_send_guard),
+    ("⑭ 407 自愈：文件死密码用本进程环境密码重写再重试", test_proxy_407_reseed),
 ]
 
 

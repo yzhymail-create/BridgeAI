@@ -206,6 +206,24 @@ def _write_json_0600(path, data):
     os.chmod(path, 0o600)
 
 
+def _proxy_env_file_values():
+    """读 state/proxy.env，返回小写键→值的 dict；读不到返回 {}。"""
+    values = {}
+    try:
+        for line in _PROXY_ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip().lower()
+            value = value.strip()
+            if value:
+                values[key] = value
+    except OSError:
+        pass
+    return values
+
+
 def _proxy_opener_from_file():
     """按请求建代理 opener：代理地址现读 state/proxy.env（在线 agent 轮值刷新）。
 
@@ -218,30 +236,76 @@ def _proxy_opener_from_file():
     好密码盖掉；刷新只能由在线聊天的 agent 从自己的环境做
     （scripts/refresh_proxy_env.sh）。
     """
-    env_file = Path(__file__).resolve().parent / "state" / "proxy.env"
+    values = _proxy_env_file_values()
     proxies = {}
-    try:
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip().lower()
-            value = value.strip()
-            if not value:
-                continue
-            if key == "http_proxy":
-                proxies["http"] = value
-            elif key == "https_proxy":
-                proxies["https"] = value
-            elif key == "all_proxy":
-                proxies.setdefault("http", value)
-                proxies.setdefault("https", value)
-    except OSError:
-        return None
+    if values.get("http_proxy"):
+        proxies["http"] = values["http_proxy"]
+    if values.get("https_proxy"):
+        proxies["https"] = values["https_proxy"]
+    if values.get("all_proxy"):
+        proxies.setdefault("http", values["all_proxy"])
+        proxies.setdefault("https", values["all_proxy"])
     if not proxies:
         return None
     return urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+
+
+# state/proxy.env 的固定位置（自测可 monkeypatch 成临时路径）。
+_PROXY_ENV_FILE = Path(__file__).resolve().parent / "state" / "proxy.env"
+
+# 本进程启动时 shell 里的代理变量（在线 agent exec 的活密码；systemd
+# 服务没有这些变量）。407 自愈用它重写 proxy.env，见
+# _reseed_proxy_env_from_os_environ。
+_ENV_PROXY_VARS = {}
+for _key in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+    _val = os.environ.get(_key) or os.environ.get(_key.upper())
+    if _val:
+        _ENV_PROXY_VARS[_key] = _val
+
+# 407 自愈每进程最多重写次数（防死密码循环写盘）。
+_PROXY_RESEED_LIMIT = 3
+_proxy_reseed_count = 0
+
+
+def _reseed_proxy_env_from_os_environ():
+    """407 时用本进程启动环境的代理变量重写 state/proxy.env（0600）。
+
+    背景（2026-12-13 实测）：wait-login 等扫码期间，另一路 exec 刷新
+    proxy.env，把正在用的密码盖掉，轮询一路 407 到 60 秒超时；
+    _http_json 内部重试只会重读文件里已死的密码。wait-login 由在线
+    agent 在同一次 exec 里先刷代理再启动，本进程环境里仍是那把活密码，
+    重写文件即恢复轮询。
+    守卫（缺一不可，防把好密码盖成死密码）：
+    - 本进程启动环境里必须有代理变量（systemd 服务没有，不动）；
+    - 环境密码与文件密码必须不同（相同说明文件密码本身已死，重写无用）；
+    - 每进程最多 3 次；内容与文件一致时不写。
+    只写密码，不记密码进日志；返回 True 表示写盘了。
+    """
+    global _proxy_reseed_count
+    if _proxy_reseed_count >= _PROXY_RESEED_LIMIT:
+        return False
+    if not _ENV_PROXY_VARS:
+        return False
+    current = _proxy_env_file_values()
+    if all(current.get(k) == v for k, v in _ENV_PROXY_VARS.items()):
+        return False
+    lines = []
+    for key in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        value = _ENV_PROXY_VARS.get(key)
+        if value:
+            lines.append(f"{key}={value}")
+            lines.append(f"{key.upper()}={value}")
+    if not lines:
+        return False
+    tmp = _PROXY_ENV_FILE.with_name(_PROXY_ENV_FILE.name + ".tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, _PROXY_ENV_FILE)
+    _proxy_reseed_count += 1
+    logging.getLogger("wechat-bridge").warning(
+        "407：proxy.env 密码已死，已用本进程启动环境的代理变量重写，重试")
+    return True
 
 
 def _open_url(req, timeout):
@@ -276,6 +340,12 @@ def _http_json(method, url, body=None, headers=None, timeout=35):
         except urllib.error.HTTPError as exc:
             if exc.code == 407 and attempt < 2:
                 last_error = f"HTTP {exc.code}：{url}"
+                # 407 自愈（2026-12-13）：请求走了文件代理（文件密码已死）
+                # 时，用本进程启动环境的代理变量重写 proxy.env 再重试；
+                # 没走文件代理（回退到环境变量）时不动文件。重试本身安全：
+                # 407 是代理没让请求出去，请求肯定没到微信服务端。
+                if _proxy_opener_from_file() is not None:
+                    _reseed_proxy_env_from_os_environ()
                 time.sleep(5)
                 continue
             raise BridgeError(f"HTTP {exc.code}：{url}") from exc

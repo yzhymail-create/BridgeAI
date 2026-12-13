@@ -673,6 +673,37 @@ def test_send_once_media():
         assert text_calls == ["纯文本回复"], "无清单时应走文本发送"
 
 
+def test_cdn_disconnect_wrapped():
+    """⑨ CDN 连接中断（RemoteDisconnected）必须包成 MediaError，不抛 traceback。
+
+    2026-12-02 发续登录二维码时实测：_post_bytes 只接 URLError/TimeoutError，
+    RemoteDisconnected（ConnectionResetError 子类）直接穿透，send-media 崩。
+    """
+    import http.client
+    client = _make_client()
+    real_urlopen = media.urllib.request.urlopen
+
+    def boom(*args, **kwargs):
+        raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+    media.urllib.request.urlopen = boom
+    try:
+        try:
+            client._post_bytes("https://cdn.example/u", b"data")
+        except MediaError:
+            pass
+        else:
+            raise AssertionError("_post_bytes 断连应抛 MediaError")
+        try:
+            client._get_bytes("https://cdn.example/d")
+        except MediaError:
+            pass
+        else:
+            raise AssertionError("_get_bytes 断连应抛 MediaError")
+    finally:
+        media.urllib.request.urlopen = real_urlopen
+
+
 TESTS = [
     ("① AES 加密往返与密钥解码", test_aes_roundtrip),
     ("② 上传参数构造与文件名判定", test_prepare_upload_and_helpers),
@@ -682,6 +713,7 @@ TESTS = [
     ("⑥ 接收下载解密往返", test_download_decrypt_roundtrip),
     ("⑦ 收消息集成：图片/文件进 inbox", test_process_message_media),
     ("⑧ send-once 媒体防重发", test_send_once_media),
+    ("⑨ CDN 断连包成 MediaError", test_cdn_disconnect_wrapped),
 ]
 
 

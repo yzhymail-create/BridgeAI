@@ -35,6 +35,7 @@
 import base64
 import binascii
 import hashlib
+import http.client
 import mimetypes
 import os
 import re
@@ -344,7 +345,11 @@ class MediaClient:
                 return resp.status, resp.headers.get("x-encrypted-param") or ""
         except urllib.error.HTTPError as exc:
             return exc.code, ""
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError,
+                http.client.HTTPException) as exc:
+            # RemoteDisconnected 等连接中断不是 URLError，必须一并包成
+            # MediaError，否则 send-media 直接抛 traceback
+            # （2026-12-02 发续登录二维码时实测）。
             raise MediaError(f"CDN 上传网络错误：{exc}") from exc
 
     def _get_bytes(self, url, timeout=DOWNLOAD_TIMEOUT):
@@ -367,7 +372,8 @@ class MediaClient:
                 return b"".join(chunks)
         except urllib.error.HTTPError as exc:
             raise MediaError(f"CDN 下载失败：HTTP {exc.code}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError,
+                http.client.HTTPException) as exc:
             raise MediaError(f"CDN 下载网络错误：{exc}") from exc
 
     # -- 上传 ---------------------------------------------------------------
