@@ -1218,6 +1218,52 @@ class Bridge:
         finally:
             self.release_lock()
 
+    def cmd_poll_once(self):
+        """单轮长轮询拉消息（hook 驱动，2026-12-24）。
+
+        背景：systemd 常驻 serve 的出口代理密码约 1 分钟过期（407），
+        常驻进程拿不到新鲜密码；hook 每轮运行带新鲜代理环境。
+        本命令只拉一轮：拿锁→getUpdates→落 inbox→存游标→释放锁。
+        锁被占（serve 或另一轮 poll 在跑）直接退出码 0 让路。
+        会话过期（-14）写日志后退出码 1，供 hook 告警。
+        """
+        session = self.load_session()
+        if not self.acquire_lock():
+            print("poll-once: 锁被占用，本轮让路")
+            return 0
+        try:
+            self._touch_heartbeat()
+            cursor = self._load_cursor()
+            processed = self._load_processed()
+            resp = self._get_updates(session, cursor, GETUPDATES_TIMEOUT)
+            ret = resp.get("ret")
+            errcode = resp.get("errcode")
+            if ret == -14 or errcode == -14:
+                self.log("error", "会话已过期（-14），poll-once 停止；请重新登录")
+                raise BridgeError("会话已过期（-14）；请重新登录")
+            if ret not in (None, 0):
+                self.log("warning", f"getUpdates 返回 ret={ret}，本轮结束")
+                return 0
+            new_cursor = resp.get("get_updates_buf")
+            if new_cursor:
+                self._save_cursor(new_cursor)
+            count = 0
+            for msg in resp.get("msgs") or []:
+                try:
+                    result = self.process_message(msg, session, processed)
+                except Exception as exc:
+                    self.log("error", f"处理消息时出错，已跳过：{exc}")
+                    continue
+                if result.startswith("ignored"):
+                    self.log("info", f"消息已忽略（{result}）")
+                else:
+                    count += 1
+            self._save_processed(processed)
+            print(f"poll-once: 本轮收到 {count} 条")
+            return 0
+        finally:
+            self.release_lock()
+
 
     # -- 发消息 -------------------------------------------------------------
 
@@ -1776,6 +1822,7 @@ def build_parser():
     sub.add_parser("login", help="取二维码（生成 PNG 并解码核对，不等扫码结果）")
     sub.add_parser("wait-login", help="轮询二维码状态，等用户扫码确认（总超时 60 秒）")
     sub.add_parser("serve", help="收消息服务：长轮询 getUpdates，只收不执行")
+    sub.add_parser("poll-once", help="单轮长轮询拉消息（hook 驱动，每轮新鲜代理）")
 
     send_parser = sub.add_parser("send", help="发文本给指定用户")
     send_parser.add_argument("--to", required=True, help="目标用户 ID（to_user_id）")
@@ -1841,6 +1888,8 @@ def main(argv=None):
             return bridge.cmd_wait_login()
         if args.command == "serve":
             return bridge.cmd_serve()
+        if args.command == "poll-once":
+            return bridge.cmd_poll_once()
         if args.command == "send":
             return bridge.cmd_send(args)
         if args.command == "send-once":
