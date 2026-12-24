@@ -14,6 +14,17 @@ BRIDGE_DIR="$HOME/workspace/wechat-bridge"
 if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
   (cd "$BRIDGE_DIR" && timeout 50 .venv/bin/python bridge.py poll-once) >/dev/null 2>&1 || log "poll-once failed" '{}'
 fi
+# 发送也走 hook（2026-12-24 教训：只改收不改发，worker 环境代理是死的，回复 407 发不出）。
+if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
+  for f in "$BRIDGE_DIR"/outbox/*.txt; do
+    [[ -e "$f" ]] || continue
+    mid="$(basename "$f" .txt)"
+    st="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2],{}).get('status',''))" "$BRIDGE_DIR/state/status.json" "$mid" 2>/dev/null || echo '')"
+    if [[ "$st" == "pending-send" || "$st" == "executing" ]]; then
+      (cd "$BRIDGE_DIR" && timeout 40 .venv/bin/python bridge.py send-once "$mid") >/dev/null 2>&1 || log "send-once failed $mid" '{}'
+    fi
+  done
+fi
 STATUS_FILE="$BRIDGE_DIR/state/status.json"
 STATE_DIR="$HOME/hooks/state/wechat-inbox-watch"
 WOKEN_FILE="$STATE_DIR/woken.txt"
