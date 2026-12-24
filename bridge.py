@@ -351,6 +351,15 @@ def _http_json(method, url, body=None, headers=None, timeout=35):
             raise BridgeError(f"HTTP {exc.code}：{url}") from exc
         except (urllib.error.URLError, TimeoutError, http.client.HTTPException,
                 OSError) as exc:
+            # 代理 407 有时以 URLError(Tunnel connection failed: 407) 形态
+            # 出现（2026-12-24 hook 轮询实测），与 HTTPError 407 同理：
+            # 请求没出代理、肯定没到服务端，重写 proxy.env 后重试安全。
+            if "407" in str(exc) and attempt < 2:
+                last_error = f"407：{url}"
+                if _proxy_opener_from_file() is not None:
+                    _reseed_proxy_env_from_os_environ()
+                time.sleep(2)
+                continue
             # RemoteDisconnected 等底层断连不会被 urllib 包成 URLError，
             # 不接住会直接杀死 serve（2026-11-23 崩溃循环根因）；统一转
             # BridgeError 后 cmd_serve 会 3 秒重试，不退出。
