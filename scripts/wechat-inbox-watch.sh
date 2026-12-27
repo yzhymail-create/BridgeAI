@@ -19,7 +19,7 @@ if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
   for f in "$BRIDGE_DIR"/outbox/*.txt; do
     [[ -e "$f" ]] || continue
     mid="$(basename "$f" .txt)"
-    st="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2],{}).get('status',''))" "$BRIDGE_DIR/state/status.json" "$mid" 2>/dev/null || echo '')"
+    st="$("$BRIDGE_DIR/.venv/bin/python" -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2],{}).get('status',''))" "$BRIDGE_DIR/state/status.json" "$mid" 2>/dev/null || echo '')"
     if [[ "$st" == "pending-send" || "$st" == "executing" ]]; then
       (cd "$BRIDGE_DIR" && timeout 40 .venv/bin/python bridge.py send-once "$mid") >/dev/null 2>&1 || log "send-once failed $mid" '{}'
     fi
@@ -37,7 +37,7 @@ if [[ ! -f "$STATUS_FILE" ]]; then
 fi
 
 # 列出状态为 received 的消息 ID（每行一个）
-RECEIVED="$(python3 - "$STATUS_FILE" <<'EOF'
+RECEIVED="$("$BRIDGE_DIR/.venv/bin/python" - "$STATUS_FILE" <<'EOF'
 import json, sys
 try:
     data = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -68,6 +68,6 @@ if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
 fi
 
 # 拼 JSON 数组作 wake 载荷
-PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"message_ids": sys.argv[1:]}, ensure_ascii=False))' "${NEW_IDS[@]}")"
+PAYLOAD="$("$BRIDGE_DIR/.venv/bin/python" -c 'import json,sys; print(json.dumps({"message_ids": sys.argv[1:]}, ensure_ascii=False))' "${NEW_IDS[@]}")"
 log "new received messages" "$PAYLOAD"
 wake "wechat inbox has ${#NEW_IDS[@]} new received message(s)" "$PAYLOAD"
