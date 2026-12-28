@@ -12,7 +12,7 @@ BRIDGE_DIR="$HOME/workspace/wechat-bridge"
 # hook 驱动拉消息（2026-12-24）：每轮带新鲜代理环境跑单轮长轮询，
 # 替代 systemd 常驻 serve（代理密码约 1 分钟过期，常驻必 407）。
 if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
-  (cd "$BRIDGE_DIR" && timeout 50 .venv/bin/python bridge.py poll-once) >/dev/null 2>&1 || log "poll-once failed" '{}'
+  (cd "$BRIDGE_DIR" && timeout 300 .venv/bin/python bridge.py poll-loop --seconds 240) >/dev/null 2>&1 || log "poll-loop failed" '{}'
 fi
 # 发送也走 hook（2026-12-24 教训：只改收不改发，worker 环境代理是死的，回复 407 发不出）。
 if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then

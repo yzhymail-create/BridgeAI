@@ -1273,6 +1273,64 @@ class Bridge:
         finally:
             self.release_lock()
 
+    def cmd_poll_loop(self, args):
+        """连续长轮询（2026-12-27）：hook 一轮内不断线拉消息。
+
+        别人常驻进程无限循环长轮询、间隔≈0；我们 hook 每轮只拉一次
+        有空窗，空闲首条撞空窗+代理过期卡 4 分钟。本命令在 hook
+        一轮内连续 getUpdates（返回立即下一轮），收到新消息立即
+        结束本轮让 hook wake；无消息跑满 --seconds 后结束。
+        """
+        session = self.load_session()
+        if not self.acquire_lock():
+            print("poll-loop: 锁被占用，本轮让路")
+            return 0
+        try:
+            deadline = time.time() + args.seconds
+            cursor = self._load_cursor()
+            processed = self._load_processed()
+            poll_timeout = GETUPDATES_TIMEOUT
+            while time.time() < deadline:
+                self._touch_heartbeat()
+                try:
+                    resp = self._get_updates(session, cursor, poll_timeout)
+                except BridgeError as exc:
+                    self.log("warning", f"getUpdates 出错，0.5 秒后重试：{exc}")
+                    time.sleep(0.5)
+                    continue
+                suggested = resp.get("longpolling_timeout_ms")
+                if isinstance(suggested, (int, float)) and suggested > 0:
+                    poll_timeout = max(5, int(suggested) // 1000)
+                ret = resp.get("ret")
+                errcode = resp.get("errcode")
+                if ret == -14 or errcode == -14:
+                    self.log("error", "会话已过期（-14），poll-loop 停止；请重新登录")
+                    raise BridgeError("会话已过期（-14）；请重新登录")
+                if ret not in (None, 0):
+                    time.sleep(0.5)
+                    continue
+                new_cursor = resp.get("get_updates_buf")
+                if new_cursor:
+                    cursor = new_cursor
+                    self._save_cursor(cursor)
+                count = 0
+                for msg in resp.get("msgs") or []:
+                    try:
+                        result = self.process_message(msg, session, processed)
+                    except Exception as exc:
+                        self.log("error", f"处理消息时出错，已跳过：{exc}")
+                        continue
+                    if not result.startswith("ignored"):
+                        count += 1
+                self._save_processed(processed)
+                if count:
+                    print(f"poll-loop: 收到 {count} 条，结束本轮唤醒处理")
+                    return 0
+            print("poll-loop: 本轮无新消息")
+            return 0
+        finally:
+            self.release_lock()
+
 
     # -- 发消息 -------------------------------------------------------------
 
@@ -1832,6 +1890,8 @@ def build_parser():
     sub.add_parser("wait-login", help="轮询二维码状态，等用户扫码确认（总超时 60 秒）")
     sub.add_parser("serve", help="收消息服务：长轮询 getUpdates，只收不执行")
     sub.add_parser("poll-once", help="单轮长轮询拉消息（hook 驱动，每轮新鲜代理）")
+    poll_loop_parser = sub.add_parser("poll-loop", help="连续长轮询拉消息（hook 一轮内不断线）")
+    poll_loop_parser.add_argument("--seconds", type=int, default=240, help="本轮最长秒数")
 
     send_parser = sub.add_parser("send", help="发文本给指定用户")
     send_parser.add_argument("--to", required=True, help="目标用户 ID（to_user_id）")
@@ -1899,6 +1959,8 @@ def main(argv=None):
             return bridge.cmd_serve()
         if args.command == "poll-once":
             return bridge.cmd_poll_once()
+        if args.command == "poll-loop":
+            return bridge.cmd_poll_loop(args)
         if args.command == "send":
             return bridge.cmd_send(args)
         if args.command == "send-once":
